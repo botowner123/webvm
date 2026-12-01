@@ -23,6 +23,9 @@
 	var fitAddon = null;
 	var cxReadFunc = null;
 	var blockCache = null;
+	var frameBenchOutputDevice = null;
+	var frameBenchWorkingDirectory = "/home/user";
+	var frameBenchRunSequence = 0;
 	var processCount = 0;
 	var curVT = 0;
 	var sideBarPinned = false;
@@ -284,6 +287,9 @@
 		var webDevice = await CheerpX.WebDevice.create("");
 		var documentsDevice = await CheerpX.WebDevice.create("documents");
 		var dataDevice = await CheerpX.DataDevice.create();
+		// A separate IndexedDB-backed mount lets Frame Bench retrieve stdout,
+		// stderr, and the exit status without scraping the visible terminal.
+		frameBenchOutputDevice = await CheerpX.IDBDevice.create(String(cacheId || "webvm") + "-framebench-output");
 		var mountPoints = [
 			// The root filesystem, as an Ext2 image
 			{type:"ext2", dev:overlayDevice, path:"/"},
@@ -291,6 +297,8 @@
 			{type:"dir", dev:webDevice, path:"/web"},
 			// Access to read-only data coming from JavaScript
 			{type:"dir", dev:dataDevice, path:"/data"},
+			// Private output files shared with the Frame Bench parent page.
+			{type:"dir", dev:frameBenchOutputDevice, path:"/framebench-output"},
 			// Automatically created device files
 			{type:"devs", path:"/dev"},
 			// Pseudo-terminals
@@ -318,6 +326,8 @@
 		cx.registerCallback("processCreated", handleProcessCreated);
 		term.scrollToBottom();
 		cxReadFunc = cx.setCustomConsole(writeData, term.cols, term.rows);
+		frameBenchVmReady = true;
+		frameBenchPost({ type: "webvm:ready", ready: true });
 		const display = document.getElementById("display");
 		if(display)
 		{
@@ -330,7 +340,12 @@
 			await cx.run(configObj.cmd, configObj.args, configObj.opts);
 		}
 	}
-	onMount(initTerminal);
+
+	onMount(() => {
+		window.addEventListener("message", handleFrameBenchInit);
+		initTerminal();
+		return () => window.removeEventListener("message", handleFrameBenchInit);
+	});
 	async function handleConnect()
 	{
 		// NOTE: Logging in with an auth key produces no login URL
@@ -360,6 +375,97 @@
 		await blockCache.reset();
 		location.reload();
 	}
+
+	// Frame Bench bridge. The parent is a local file (opaque origin "null"),
+	// so use a transferred MessagePort rather than trusting window messages for commands.
+	let frameBenchPort = null;
+	let frameBenchVmReady = false;
+	let frameBenchCommandBusy = false;
+	function frameBenchPost(message) {
+		if (frameBenchPort) frameBenchPort.postMessage({ source: "webvm-framebench", ...message });
+	}
+	async function readFrameBenchOutput(path) {
+		const blob = await frameBenchOutputDevice.readFileAsBlob(path);
+		return blob ? await blob.text() : "";
+	}
+	async function handleFrameBenchCommand(data) {
+		const requestId = typeof data.requestId === "string" ? data.requestId.slice(0, 100) : "";
+		const command = data.command;
+		if (!requestId) return;
+		if (typeof command !== "string" || !command.trim() || command.length > 20000 || command.includes("\0")) {
+			frameBenchPost({ type: "webvm:result", requestId, ok: false, error: "Invalid command. Commands must be 1–20,000 characters." });
+			return;
+		}
+		if (!frameBenchVmReady || !cx || !frameBenchOutputDevice) {
+			frameBenchPost({ type: "webvm:result", requestId, ok: false, error: "The WebVM Linux environment is not ready yet." });
+			return;
+		}
+		if (frameBenchCommandBusy) {
+			frameBenchPost({ type: "webvm:result", requestId, ok: false, error: "WebVM is already executing another command." });
+			return;
+		}
+		frameBenchCommandBusy = true;
+		frameBenchPost({ type: "webvm:command-started", requestId });
+		const runId = "run-" + (++frameBenchRunSequence);
+		const stdoutPath = "/" + runId + ".stdout";
+		const stderrPath = "/" + runId + ".stderr";
+		const statusPath = "/" + runId + ".status";
+		const cwdPath = "/" + runId + ".cwd";
+		try {
+			// Run Bash as a separate CheerpX process. Output is redirected to the
+			// private IDB mount, so it never has to be reconstructed from xterm rows.
+			// The working directory is carried between calls for normal "cd" usage.
+			const script = 'eval "$1" > /framebench-output/' + runId + '.stdout 2> /framebench-output/' + runId + '.stderr; __fb_status=$?; printf "%s" "$__fb_status" > /framebench-output/' + runId + '.status; pwd > /framebench-output/' + runId + '.cwd';
+			const runOptions = { ...(configObj.opts || {}), cwd: frameBenchWorkingDirectory };
+			const result = await cx.run("/bin/bash", ["-c", script, "framebench", command], runOptions);
+			const [stdout, stderr, statusText, cwdText] = await Promise.all([
+				readFrameBenchOutput(stdoutPath),
+				readFrameBenchOutput(stderrPath),
+				readFrameBenchOutput(statusPath),
+				readFrameBenchOutput(cwdPath)
+			]);
+			if (cwdText.trim().startsWith("/")) frameBenchWorkingDirectory = cwdText.trim();
+			const exitCode = statusText.trim() === "" ? result.status : Number.parseInt(statusText.trim(), 10);
+			const maxOutput = 30000;
+			const combined = (stdout + (stderr ? (stdout ? "\\n" : "") + stderr : "")).slice(-maxOutput);
+			frameBenchPost({
+				type: "webvm:result",
+				requestId,
+				ok: true,
+				output: combined,
+				stdout: stdout.slice(-maxOutput),
+				stderr: stderr.slice(-maxOutput),
+				exitCode: Number.isFinite(exitCode) ? exitCode : result.status,
+				cwd: frameBenchWorkingDirectory
+			});
+		} catch (error) {
+			frameBenchPost({ type: "webvm:result", requestId, ok: false, error: String(error?.message || error) });
+		} finally {
+			// Keep the IndexedDB output area small; these files are temporary.
+			try {
+				await cx.run("/bin/rm", ["-f", "/framebench-output/" + runId + ".stdout", "/framebench-output/" + runId + ".stderr", "/framebench-output/" + runId + ".status", "/framebench-output/" + runId + ".cwd"]);
+			} catch (_) {}
+			frameBenchCommandBusy = false;
+		}
+	}
+	function handleFrameBenchPortMessage(event) {
+		const data = event.data;
+		if (!data || typeof data !== "object") return;
+		if (data.type === "framebench:ping") {
+			frameBenchPost({ type: "webvm:status", ready: frameBenchVmReady, busy: frameBenchCommandBusy });
+		} else if (data.type === "framebench:run") {
+			handleFrameBenchCommand(data);
+		}
+	}
+	function handleFrameBenchInit(event) {
+		if (event.source !== window.parent || event.origin !== "null" || !event.ports || !event.ports[0] || frameBenchPort)
+			return;
+		frameBenchPort = event.ports[0];
+		frameBenchPort.onmessage = handleFrameBenchPortMessage;
+		frameBenchPort.start();
+		frameBenchPost({ type: "webvm:connected", ready: frameBenchVmReady });
+	}
+
 	async function handleTool(tool)
 	{
 		return await handleToolImpl(tool, term);
