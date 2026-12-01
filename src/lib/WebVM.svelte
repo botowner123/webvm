@@ -392,7 +392,7 @@
 		const requestId = typeof data.requestId === "string" ? data.requestId.slice(0, 100) : "";
 		const command = data.command;
 		if (!requestId) return;
-		if (typeof command !== "string" || !command.trim() || command.length > 20000 || command.includes("\\0")) {
+		if (typeof command !== "string" || !command.trim() || command.length > 20000 || command.includes("\0")) {
 			frameBenchPost({ type: "webvm:result", requestId, ok: false, error: "Invalid command. Commands must be 1–20,000 characters." });
 			return;
 		}
@@ -415,7 +415,7 @@
 			// Run Bash as a separate CheerpX process. Output is redirected to the
 			// private IDB mount, so it never has to be reconstructed from xterm rows.
 			// The working directory is carried between calls for normal "cd" usage.
-			const script = 'eval "$1"; __fb_status=$?; printf "%s" "$__fb_status" > /framebench-output/' + runId + '.status; pwd > /framebench-output/' + runId + '.cwd';
+			const script = 'eval "$1" > /framebench-output/' + runId + '.stdout 2> /framebench-output/' + runId + '.stderr; __fb_status=$?; printf "%s" "$__fb_status" > /framebench-output/' + runId + '.status; pwd > /framebench-output/' + runId + '.cwd';
 			const result = await cx.run("/bin/bash", ["-c", script, "framebench", command], { cwd: frameBenchWorkingDirectory });
 			const [stdout, stderr, statusText, cwdText] = await Promise.all([
 				readFrameBenchOutput(stdoutPath),
