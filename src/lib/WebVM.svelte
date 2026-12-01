@@ -23,6 +23,9 @@
 	var fitAddon = null;
 	var cxReadFunc = null;
 	var blockCache = null;
+	var frameBenchOutputDevice = null;
+	var frameBenchWorkingDirectory = "/home/user";
+	var frameBenchRunSequence = 0;
 	var processCount = 0;
 	var curVT = 0;
 	var sideBarPinned = false;
@@ -284,6 +287,9 @@
 		var webDevice = await CheerpX.WebDevice.create("");
 		var documentsDevice = await CheerpX.WebDevice.create("documents");
 		var dataDevice = await CheerpX.DataDevice.create();
+		// A separate IndexedDB-backed mount lets Frame Bench retrieve stdout,
+		// stderr, and the exit status without scraping the visible terminal.
+		frameBenchOutputDevice = await CheerpX.IDBDevice.create(String(cacheId || "webvm") + "-framebench-output");
 		var mountPoints = [
 			// The root filesystem, as an Ext2 image
 			{type:"ext2", dev:overlayDevice, path:"/"},
@@ -291,6 +297,8 @@
 			{type:"dir", dev:webDevice, path:"/web"},
 			// Access to read-only data coming from JavaScript
 			{type:"dir", dev:dataDevice, path:"/data"},
+			// Private output files shared with the Frame Bench parent page.
+			{type:"dir", dev:frameBenchOutputDevice, path:"/framebench-output"},
 			// Automatically created device files
 			{type:"devs", path:"/dev"},
 			// Pseudo-terminals
@@ -376,6 +384,10 @@
 	function frameBenchPost(message) {
 		if (frameBenchPort) frameBenchPort.postMessage({ source: "webvm-framebench", ...message });
 	}
+	async function readFrameBenchOutput(path) {
+		const blob = await frameBenchOutputDevice.readFileAsBlob(path);
+		return blob ? await blob.text() : "";
+	}
 	async function handleFrameBenchCommand(data) {
 		const requestId = typeof data.requestId === "string" ? data.requestId.slice(0, 100) : "";
 		const command = data.command;
@@ -384,7 +396,7 @@
 			frameBenchPost({ type: "webvm:result", requestId, ok: false, error: "Invalid command. Commands must be 1–20,000 characters." });
 			return;
 		}
-		if (!frameBenchVmReady || !term) {
+		if (!frameBenchVmReady || !cx || !frameBenchOutputDevice) {
 			frameBenchPost({ type: "webvm:result", requestId, ok: false, error: "The WebVM Linux environment is not ready yet." });
 			return;
 		}
@@ -394,12 +406,44 @@
 		}
 		frameBenchCommandBusy = true;
 		frameBenchPost({ type: "webvm:command-started", requestId });
+		const runId = "run-" + (++frameBenchRunSequence);
+		const stdoutPath = "/" + runId + ".stdout";
+		const stderrPath = "/" + runId + ".stderr";
+		const statusPath = "/" + runId + ".status";
+		const cwdPath = "/" + runId + ".cwd";
 		try {
-			const output = await handleToolImpl({ command }, term);
-			frameBenchPost({ type: "webvm:result", requestId, ok: true, output: String(output || "").slice(-30000) });
+			// Run Bash as a separate CheerpX process. Output is redirected to the
+			// private IDB mount, so it never has to be reconstructed from xterm rows.
+			// The working directory is carried between calls for normal "cd" usage.
+			const script = 'eval "$1"; __fb_status=$?; printf "%s" "$__fb_status" > /framebench-output/' + runId + '.status; pwd > /framebench-output/' + runId + '.cwd';
+			const result = await cx.run("/bin/bash", ["-c", script, "framebench", command], { cwd: frameBenchWorkingDirectory });
+			const [stdout, stderr, statusText, cwdText] = await Promise.all([
+				readFrameBenchOutput(stdoutPath),
+				readFrameBenchOutput(stderrPath),
+				readFrameBenchOutput(statusPath),
+				readFrameBenchOutput(cwdPath)
+			]);
+			if (cwdText.trim().startsWith("/")) frameBenchWorkingDirectory = cwdText.trim();
+			const exitCode = statusText.trim() === "" ? result.status : Number.parseInt(statusText.trim(), 10);
+			const maxOutput = 30000;
+			const combined = (stdout + (stderr ? (stdout ? "\\n" : "") + stderr : "")).slice(-maxOutput);
+			frameBenchPost({
+				type: "webvm:result",
+				requestId,
+				ok: true,
+				output: combined,
+				stdout: stdout.slice(-maxOutput),
+				stderr: stderr.slice(-maxOutput),
+				exitCode: Number.isFinite(exitCode) ? exitCode : result.status,
+				cwd: frameBenchWorkingDirectory
+			});
 		} catch (error) {
 			frameBenchPost({ type: "webvm:result", requestId, ok: false, error: String(error?.message || error) });
 		} finally {
+			// Keep the IndexedDB output area small; these files are temporary.
+			try {
+				await cx.run("/bin/rm", ["-f", "/framebench-output/" + runId + ".stdout", "/framebench-output/" + runId + ".stderr", "/framebench-output/" + runId + ".status", "/framebench-output/" + runId + ".cwd"]);
+			} catch (_) {}
 			frameBenchCommandBusy = false;
 		}
 	}
