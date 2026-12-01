@@ -318,6 +318,8 @@
 		cx.registerCallback("processCreated", handleProcessCreated);
 		term.scrollToBottom();
 		cxReadFunc = cx.setCustomConsole(writeData, term.cols, term.rows);
+		frameBenchVmReady = true;
+		frameBenchPost({ type: "webvm:ready", ready: true });
 		const display = document.getElementById("display");
 		if(display)
 		{
@@ -330,7 +332,12 @@
 			await cx.run(configObj.cmd, configObj.args, configObj.opts);
 		}
 	}
-	onMount(initTerminal);
+
+	onMount(() => {
+		window.addEventListener("message", handleFrameBenchMessage);
+		initTerminal();
+		return () => window.removeEventListener("message", handleFrameBenchMessage);
+	});
 	async function handleConnect()
 	{
 		// NOTE: Logging in with an auth key produces no login URL
@@ -360,6 +367,66 @@
 		await blockCache.reset();
 		location.reload();
 	}
+
+	// Frame Bench bridge: commands are accepted only from the exact parent origin
+	// supplied as ?framebenchOrigin=https%3A%2F%2Fyour-framebench-origin.example
+	const frameBenchParentOrigin = (() => {
+		try {
+			const value = new URLSearchParams(window.location.search).get("framebenchOrigin");
+			if (!value) return null;
+			const parsed = new URL(value);
+			return parsed.protocol === "https:" || parsed.protocol === "http:" ? parsed.origin : null;
+		} catch {
+			return null;
+		}
+	})();
+	let frameBenchVmReady = false;
+	let frameBenchCommandBusy = false;
+	function frameBenchPost(message) {
+		if (frameBenchParentOrigin && window.parent !== window) {
+			window.parent.postMessage({ source: "webvm-framebench", ...message }, frameBenchParentOrigin);
+		}
+	}
+	async function handleFrameBenchMessage(event) {
+		if (!frameBenchParentOrigin || event.source !== window.parent || event.origin !== frameBenchParentOrigin)
+			return;
+		const data = event.data;
+		if (!data || typeof data !== "object")
+			return;
+		if (data.type === "framebench:ping") {
+			frameBenchPost({ type: "webvm:status", ready: frameBenchVmReady, busy: frameBenchCommandBusy });
+			return;
+		}
+		if (data.type !== "framebench:run")
+			return;
+		const requestId = typeof data.requestId === "string" ? data.requestId.slice(0, 100) : "";
+		const command = data.command;
+		if (!requestId)
+			return;
+		if (typeof command !== "string" || !command.trim() || command.length > 20000 || command.includes("\\0")) {
+			frameBenchPost({ type: "webvm:result", requestId, ok: false, error: "Invalid command. Commands must be 1–20,000 characters." });
+			return;
+		}
+		if (!frameBenchVmReady || !term) {
+			frameBenchPost({ type: "webvm:result", requestId, ok: false, error: "The WebVM Linux environment is not ready yet." });
+			return;
+		}
+		if (frameBenchCommandBusy) {
+			frameBenchPost({ type: "webvm:result", requestId, ok: false, error: "WebVM is already executing another command." });
+			return;
+		}
+		frameBenchCommandBusy = true;
+		frameBenchPost({ type: "webvm:command-started", requestId });
+		try {
+			const output = await handleToolImpl({ command }, term);
+			frameBenchPost({ type: "webvm:result", requestId, ok: true, output: String(output || "").slice(-30000) });
+		} catch (error) {
+			frameBenchPost({ type: "webvm:result", requestId, ok: false, error: String(error?.message || error) });
+		} finally {
+			frameBenchCommandBusy = false;
+		}
+	}
+
 	async function handleTool(tool)
 	{
 		return await handleToolImpl(tool, term);
