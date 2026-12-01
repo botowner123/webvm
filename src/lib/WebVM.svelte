@@ -334,9 +334,9 @@
 	}
 
 	onMount(() => {
-		window.addEventListener("message", handleFrameBenchMessage);
+		window.addEventListener("message", handleFrameBenchInit);
 		initTerminal();
-		return () => window.removeEventListener("message", handleFrameBenchMessage);
+		return () => window.removeEventListener("message", handleFrameBenchInit);
 	});
 	async function handleConnect()
 	{
@@ -368,41 +368,18 @@
 		location.reload();
 	}
 
-	// Frame Bench bridge: commands are accepted only from the exact parent origin
-	// supplied as ?framebenchOrigin=https%3A%2F%2Fyour-framebench-origin.example
-	const frameBenchParentOrigin = (() => {
-		try {
-			const value = new URLSearchParams(window.location.search).get("framebenchOrigin");
-			if (!value) return null;
-			const parsed = new URL(value);
-			return parsed.protocol === "https:" || parsed.protocol === "http:" ? parsed.origin : null;
-		} catch {
-			return null;
-		}
-	})();
+	// Frame Bench bridge. The parent is a local file (opaque origin "null"),
+	// so use a transferred MessagePort rather than trusting window messages for commands.
+	let frameBenchPort = null;
 	let frameBenchVmReady = false;
 	let frameBenchCommandBusy = false;
 	function frameBenchPost(message) {
-		if (frameBenchParentOrigin && window.parent !== window) {
-			window.parent.postMessage({ source: "webvm-framebench", ...message }, frameBenchParentOrigin);
-		}
+		if (frameBenchPort) frameBenchPort.postMessage({ source: "webvm-framebench", ...message });
 	}
-	async function handleFrameBenchMessage(event) {
-		if (!frameBenchParentOrigin || event.source !== window.parent || event.origin !== frameBenchParentOrigin)
-			return;
-		const data = event.data;
-		if (!data || typeof data !== "object")
-			return;
-		if (data.type === "framebench:ping") {
-			frameBenchPost({ type: "webvm:status", ready: frameBenchVmReady, busy: frameBenchCommandBusy });
-			return;
-		}
-		if (data.type !== "framebench:run")
-			return;
+	async function handleFrameBenchCommand(data) {
 		const requestId = typeof data.requestId === "string" ? data.requestId.slice(0, 100) : "";
 		const command = data.command;
-		if (!requestId)
-			return;
+		if (!requestId) return;
 		if (typeof command !== "string" || !command.trim() || command.length > 20000 || command.includes("\\0")) {
 			frameBenchPost({ type: "webvm:result", requestId, ok: false, error: "Invalid command. Commands must be 1–20,000 characters." });
 			return;
@@ -425,6 +402,23 @@
 		} finally {
 			frameBenchCommandBusy = false;
 		}
+	}
+	function handleFrameBenchPortMessage(event) {
+		const data = event.data;
+		if (!data || typeof data !== "object") return;
+		if (data.type === "framebench:ping") {
+			frameBenchPost({ type: "webvm:status", ready: frameBenchVmReady, busy: frameBenchCommandBusy });
+		} else if (data.type === "framebench:run") {
+			handleFrameBenchCommand(data);
+		}
+	}
+	function handleFrameBenchInit(event) {
+		if (event.source !== window.parent || event.origin !== "null" || !event.ports || !event.ports[0] || frameBenchPort)
+			return;
+		frameBenchPort = event.ports[0];
+		frameBenchPort.onmessage = handleFrameBenchPortMessage;
+		frameBenchPort.start();
+		frameBenchPost({ type: "webvm:connected", ready: frameBenchVmReady });
 	}
 
 	async function handleTool(tool)
