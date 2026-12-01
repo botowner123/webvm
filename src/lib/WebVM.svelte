@@ -416,7 +416,8 @@
 			// private IDB mount, so it never has to be reconstructed from xterm rows.
 			// The working directory is carried between calls for normal "cd" usage.
 			const script = 'eval "$1" > /framebench-output/' + runId + '.stdout 2> /framebench-output/' + runId + '.stderr; __fb_status=$?; printf "%s" "$__fb_status" > /framebench-output/' + runId + '.status; pwd > /framebench-output/' + runId + '.cwd';
-			const result = await cx.run("/bin/bash", ["-c", script, "framebench", command], { cwd: frameBenchWorkingDirectory });
+			const runOptions = { ...(configObj.opts || {}), cwd: frameBenchWorkingDirectory };
+			const result = await cx.run("/bin/bash", ["-c", script, "framebench", command], runOptions);
 			const [stdout, stderr, statusText, cwdText] = await Promise.all([
 				readFrameBenchOutput(stdoutPath),
 				readFrameBenchOutput(stderrPath),
